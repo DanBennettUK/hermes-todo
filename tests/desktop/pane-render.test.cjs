@@ -257,7 +257,7 @@ async function flush() {
   for (let i = 0; i < 8; i += 1) await act(async () => { await Promise.resolve() })
 }
 
-function startNowEnv({ stored = {}, hostProfile = 'field', task = {}, todoProfile, pinnedProfile = '' } = {}) {
+function startNowEnv({ stored = {}, hostProfile = 'field', task = {}, todoProfile, pinnedProfile = '', routed = false } = {}) {
   const board = {
     ...categorizedBoard,
     tasks: categorizedBoard.tasks.map(item => ({ ...item, subtasks: [], ...task })),
@@ -266,12 +266,20 @@ function startNowEnv({ stored = {}, hostProfile = 'field', task = {}, todoProfil
   const env = setup(board, hostProfile, pinnedProfile)
   for (const [key, value] of Object.entries(stored)) env.ctx.storage.set(key, value)
   const rpc = []
+  const profileRpc = []
+  const retains = []
+  const releases = []
+  const order = []
   const opened = []
   const notices = []
   const errors = []
   const rest = []
   const navigations = []
   env.rpc = rpc
+  env.profileRpc = profileRpc
+  env.retains = retains
+  env.releases = releases
+  env.order = order
   env.opened = opened
   env.notices = notices
   env.errors = errors
@@ -285,9 +293,29 @@ function startNowEnv({ stored = {}, hostProfile = 'field', task = {}, todoProfil
   }
   env.host.request = async (method, params) => {
     rpc.push({ method, params })
+    order.push(`request:${method}`)
     const answer = env.responses[method]
     if (answer instanceof Error) throw answer
     return answer ?? {}
+  }
+  if (routed) {
+    // A Desktop that has the profile-routing API. requestProfile records the
+    // profile it dialed; retainProfile returns an idempotent release.
+    env.host.requestProfile = async (profile, method, params) => {
+      profileRpc.push({ profile, method, params })
+      order.push(method)
+      const answer = env.responses[method]
+      if (answer instanceof Error) throw answer
+      return answer ?? {}
+    }
+    env.host.retainProfile = async (profile, options) => {
+      retains.push({ profile, options })
+      order.push('retain')
+      return () => {
+        releases.push(profile)
+        order.push('release')
+      }
+    }
   }
   env.host.openSession = async (id, options) => { opened.push({ id, options }) }
   env.host.navigate = path => navigations.push(path)
@@ -352,8 +380,9 @@ test('bot mode posts a queued handover to the existing Bot Chat and never create
     await flush()
     assert.deepEqual(methods(env), ['session.list', 'session.resume', 'prompt.submit'])
     assert.deepEqual(env.rpc[0].params, { profile: 'eevee', title: 'Bot Chat', limit: 200, include_hidden: true })
-    assert.deepEqual(env.rpc[1].params, { session_id: 'bot-chat-1' })
+    assert.deepEqual(env.rpc[1].params, { session_id: 'bot-chat-1', profile: 'eevee' })
     assert.equal(env.rpc[2].params.session_id, 'runtime-bot-1')
+    assert.equal(env.rpc[2].params.profile, 'eevee')
     assert.equal(env.rpc[2].params.queued, true)
     assert.match(env.rpc[2].params.text, /Hermes Todo task ID: task-1/)
     assert.match(env.rpc[2].params.text, /Task: Ship the notes/)
@@ -379,6 +408,69 @@ test('bot mode posts a queued handover to the existing Bot Chat and never create
     env.cleanup()
   }
 })
+
+test('bot mode routes the lookup, resume and submit through requestProfile', async () => {
+  const env = startNowEnv({ stored: { 'bot-mode': true }, routed: true })
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.deepEqual(env.profileRpc.map(call => call.method), ['session.list', 'session.resume', 'prompt.submit'])
+    assert.deepEqual(env.profileRpc.map(call => call.profile), ['eevee', 'eevee', 'eevee'])
+    assert.deepEqual(env.profileRpc[0].params, { title: 'Bot Chat', limit: 200, include_hidden: true, profile: 'eevee' })
+    assert.deepEqual(env.profileRpc[1].params, { session_id: 'bot-chat-1', profile: 'eevee' })
+    assert.equal(env.profileRpc[2].params.session_id, 'runtime-bot-1')
+    assert.equal(env.profileRpc[2].params.profile, 'eevee')
+    assert.equal(env.profileRpc[2].params.queued, true)
+    // A profile-scoped RPC never lands on the default backend.
+    assert.deepEqual(env.rpc, [])
+    assert.deepEqual(env.retains, [{ profile: 'eevee', options: { spawnPriority: 'foreground' } }])
+    assert.deepEqual(env.releases, ['eevee'])
+    assert.deepEqual(env.order, ['session.list', 'retain', 'session.resume', 'prompt.submit', 'release'])
+    assert.equal(env.opened.length, 1)
+    assert.deepEqual(env.errors, [])
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('bot mode falls back to host.request with the profile when requestProfile is missing', async () => {
+  const env = startNowEnv({ stored: { 'bot-mode': true } })
+  assert.equal(env.host.requestProfile, undefined)
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.deepEqual(methods(env), ['session.list', 'session.resume', 'prompt.submit'])
+    assert.deepEqual(env.rpc[0].params, { profile: 'eevee', title: 'Bot Chat', limit: 200, include_hidden: true })
+    assert.deepEqual(env.rpc[1].params, { session_id: 'bot-chat-1', profile: 'eevee' })
+    assert.equal(env.rpc[2].params.profile, 'eevee')
+    assert.deepEqual(env.retains, [], 'no retain without the host API')
+    assert.deepEqual(env.errors, [])
+  } finally {
+    env.cleanup()
+  }
+})
+
+for (const failing of ['session.resume', 'prompt.submit']) {
+  test(`bot mode releases the retained profile when ${failing} fails`, async () => {
+    const env = startNowEnv({ stored: { 'bot-mode': true }, routed: true })
+    env.responses[failing] = new Error('4009 session busy')
+    try {
+      const root = env.mount(env.TodoPane, { ctx: env.ctx })
+      await act(async () => { button(root, 'Start Now').props.onClick() })
+      await flush()
+      assert.deepEqual(env.retains, [{ profile: 'eevee', options: { spawnPriority: 'foreground' } }])
+      assert.deepEqual(env.releases, ['eevee'])
+      assert.equal(env.order.at(-1), 'release')
+      assert.equal(env.errors.length, 1)
+      assert.match(env.errors[0].message, /nothing was sent/)
+      assert.equal(env.opened.length, 0)
+    } finally {
+      env.cleanup()
+    }
+  })
+}
 
 test('a desktop profile pin beats the server profile and the ambient profile', async () => {
   const saved = startNowEnv({

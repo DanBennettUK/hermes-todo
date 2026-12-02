@@ -140,12 +140,22 @@ function pickBotChat(rows, profile) {
   return { registryId: row.id, openId }
 }
 
+// Profile-scoped RPC. host.request goes to the active or default-launch
+// backend, so a chat living on another profile reads as "session not found"
+// (4007). host.requestProfile dials the named profile instead; older Desktops
+// lack it, and then the profile travels in the params as a fallback.
+async function requestOnProfile(profile, method, params = {}) {
+  if (typeof host.requestProfile === 'function') {
+    return host.requestProfile(profile, method, { ...params, profile })
+  }
+  return host.request(method, { ...params, profile })
+}
+
 // Read-only. Fails closed: a failed or empty lookup never reads as "no chat yet".
 async function findBotChat(profile) {
   let response
   try {
-    response = await host.request('session.list', {
-      profile,
+    response = await requestOnProfile(profile, 'session.list', {
       title: BOT_CHAT_TITLE,
       limit: BOT_CHAT_LIST_LIMIT,
       include_hidden: true
@@ -2403,13 +2413,23 @@ function TodoPane({ ctx }) {
           const chat = await findBotChat(profile)
           if (!(await promote())) return
           const handover = buildWorkPrompt({ ...task, plan: 'now', inbox: false }, { botChat: true })
+          // Hold the profile's socket across this two-RPC sequence. Each
+          // request is its own lease, and a dropped socket can reap the
+          // runtime session minted by resume (4001). Older Desktops lack this.
+          const release = typeof host.retainProfile === 'function'
+            ? await host.retainProfile(profile, { spawnPriority: 'foreground' })
+            : () => {}
           try {
-            const resumed = await host.request('session.resume', { session_id: chat.openId })
+            const resumed = await requestOnProfile(profile, 'session.resume', { session_id: chat.openId })
             const runtimeId = resumed?.session_id || chat.openId
-            await host.request('prompt.submit', { session_id: runtimeId, text: handover, queued: true })
+            await requestOnProfile(profile, 'prompt.submit', { session_id: runtimeId, text: handover, queued: true })
           } catch (postError) {
             host.notifyError(postError, `Could not post to ${profile}'s ${BOT_CHAT_TITLE}. The task is in Now but nothing was sent`)
             return
+          } finally {
+            // Release is cleanup for a sequence that may already have posted.
+            // It must not turn a delivered handover into a reported failure.
+            try { release() } catch {}
           }
           try {
             await openStoredSessionTab(chat.openId, { profile, tabTitle: BOT_CHAT_TITLE, hydrate: true })
