@@ -25,7 +25,7 @@ const HOST_ICONS = [
   'X'
 ]
 
-function setup(board, hostProfile = 'work') {
+function setup(board, hostProfile = 'work', pinnedProfile = '') {
   const old = { setTimeout, clearTimeout, window: global.window, document: global.document }
   global.window = {
     addEventListener() {},
@@ -106,6 +106,7 @@ function setup(board, hostProfile = 'work') {
   const source = fs.readFileSync(path.resolve(__dirname, '../../desktop-plugin/hermes-todo/plugin.js'), 'utf8')
     .replace(/import[\s\S]*?from ['"][^'"]+['"]\s*/g, '')
     .replace('export default {', 'const plugin = {')
+    .replace("const PINNED_PROFILE = ''", `const PINNED_PROFILE = ${JSON.stringify(pinnedProfile)}`)
   const scope = { ...sdk, ...React, jsx, jsxs }
   const code = new Function(...Object.keys(scope), `${source}\nreturn { TodoPane, SubtaskEditor, plugin }`)
   const loaded = code(...Object.values(scope))
@@ -256,13 +257,13 @@ async function flush() {
   for (let i = 0; i < 8; i += 1) await act(async () => { await Promise.resolve() })
 }
 
-function startNowEnv({ stored = {}, hostProfile = 'field', task = {}, todoProfile } = {}) {
+function startNowEnv({ stored = {}, hostProfile = 'field', task = {}, todoProfile, pinnedProfile = '' } = {}) {
   const board = {
     ...categorizedBoard,
     tasks: categorizedBoard.tasks.map(item => ({ ...item, subtasks: [], ...task })),
     ...(todoProfile ? { todoProfile } : {})
   }
-  const env = setup(board, hostProfile)
+  const env = setup(board, hostProfile, pinnedProfile)
   for (const [key, value] of Object.entries(stored)) env.ctx.storage.set(key, value)
   const rpc = []
   const opened = []
@@ -376,6 +377,45 @@ test('bot mode posts a queued handover to the existing Bot Chat and never create
     assert.deepEqual(env.errors, [])
   } finally {
     env.cleanup()
+  }
+})
+
+test('a desktop profile pin beats the server profile and the ambient profile', async () => {
+  const saved = startNowEnv({
+    stored: { 'bot-mode': true, 'bot-mode-profile': 'Ops' },
+    todoProfile: 'work',
+    hostProfile: 'field',
+    pinnedProfile: 'eevee'
+  })
+  try {
+    const root = saved.mount(saved.TodoPane, { ctx: saved.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.equal(saved.rpc[0].params.profile, 'ops')
+    assert.equal(saved.opened[0].options.profile, 'ops')
+  } finally {
+    saved.cleanup()
+  }
+  const pinned = startNowEnv({ stored: { 'bot-mode': true }, todoProfile: 'work', hostProfile: 'field', pinnedProfile: 'eevee' })
+  try {
+    const root = pinned.mount(pinned.TodoPane, { ctx: pinned.ctx })
+    assert.match(textOf(root), /Bot mode on · eevee/)
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.equal(pinned.rpc[0].params.profile, 'eevee')
+    assert.notEqual(pinned.rpc[0].params.profile, 'field')
+  } finally {
+    pinned.cleanup()
+  }
+  const dedicated = startNowEnv({ todoProfile: 'work', hostProfile: 'field', pinnedProfile: 'eevee' })
+  try {
+    const root = dedicated.mount(dedicated.TodoPane, { ctx: dedicated.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.equal(dedicated.rpc[0].params.profile, 'eevee')
+    assert.equal(dedicated.opened[0].options.profile, 'eevee')
+  } finally {
+    dedicated.cleanup()
   }
 })
 

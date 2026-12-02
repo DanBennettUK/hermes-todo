@@ -19,6 +19,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 const ID = 'hermes-todo'
 const LEGACY_STORAGE_KEY = 'board'
 const MIGRATION_KEY = 'remote-board-v1-migrated'
+const PINNED_PROFILE = ''
 const ESTIMATES = [15, 25, 45, 60]
 const PLANS = new Set(['now', 'today', 'later'])
 const STATUSES = new Set(['open', 'waiting', 'blocked', 'done'])
@@ -60,9 +61,6 @@ const DEFAULT_BOT_PROFILE = 'eevee'
 const BOT_CHAT_TITLE = 'Bot Chat'
 const BOT_CHAT_LIST_LIMIT = 200
 
-// Bot mode never follows the ambient Desktop profile, which is unreliable
-// while Bot Mode is active. Order: a profile saved in ctx.storage, the
-// profile the Todo board is pinned to, then DEFAULT_BOT_PROFILE.
 function resolveBotProfile(ctx, todoProfile) {
   let saved = ''
   try {
@@ -70,7 +68,7 @@ function resolveBotProfile(ctx, todoProfile) {
   } catch {
     saved = ''
   }
-  return saved || canonicalTodoProfile(todoProfile) || DEFAULT_BOT_PROFILE
+  return saved || canonicalTodoProfile(PINNED_PROFILE) || canonicalTodoProfile(todoProfile) || DEFAULT_BOT_PROFILE
 }
 
 const botModeStores = new WeakMap()
@@ -355,6 +353,12 @@ function dropTaskAt(task, x, y) {
   dropContext.reorder(task.id, payload)
 }
 
+function resolveProfileOverride(ambient) {
+  const pinned = PINNED_PROFILE.trim()
+  if (pinned) return pinned
+  return typeof ambient === 'string' ? ambient.trim() : ''
+}
+
 function legacyDimensions(lane) {
   if (lane === 'now') return { plan: 'now', status: 'open' }
   if (lane === 'waiting') return { plan: 'today', status: 'waiting' }
@@ -623,7 +627,8 @@ function optimisticPatch(board, id, changes) {
 
 function useRemoteBoard(ctx) {
   const legacyBoard = useMemo(() => normaliseBoard(ctx.storage.get(LEGACY_STORAGE_KEY, emptyBoard())), [ctx.storage])
-  const activeProfile = useValue(host.state.profile)
+  const ambientProfile = useValue(host.state.profile)
+  const activeProfile = resolveProfileOverride(ambientProfile)
   const queryClient = useQueryClient()
   const queryKey = useMemo(() => [ID, 'board', activeProfile || 'default'], [activeProfile])
   const [pendingIds, setPendingIds] = useState(() => new Set())
@@ -1372,7 +1377,7 @@ function SubtaskEditor({ task, disabled, addSubtask, updateSubtask, removeSubtas
 }
 
 function TaskDetails({ ctx, task, disabled, update, remove, close, closeRequestRef, completeSession, addSubtask, updateSubtask, removeSubtask, reorderSubtask, boardRevision }) {
-  const activeProfile = useValue(host.state.profile)
+  const activeProfile = resolveProfileOverride(useValue(host.state.profile))
   const initialDraftRef = useRef(null)
   if (initialDraftRef.current === null) {
     const localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
@@ -2307,15 +2312,15 @@ function TodoPane({ ctx }) {
     for (const key of ['today', 'tomorrow', 'this-week', 'this-month', 'soon']) {
       grouped[key].sort(byPosition)
     }
-    const dueThenCreated = (a, b) => {
-      const aPriority = a.priority || 99
-      const bPriority = b.priority || 99
+    const dueThenPriorityThenCreated = (a, b) => {
       const aDue = a.dueDate || a.dueAt || '9999'
       const bDue = b.dueDate || b.dueAt || '9999'
-      return aPriority - bPriority || aDue.localeCompare(bDue) || timeValue(a.createdAt) - timeValue(b.createdAt)
+      const aPriority = a.priority || 99
+      const bPriority = b.priority || 99
+      return aDue.localeCompare(bDue) || aPriority - bPriority || timeValue(a.createdAt) - timeValue(b.createdAt)
     }
     for (const key of ['inbox', 'now', 'waiting', 'blocked']) {
-      grouped[key].sort(dueThenCreated)
+      grouped[key].sort(dueThenPriorityThenCreated)
     }
     grouped.done.sort((a, b) => timeValue(b.completedAt) - timeValue(a.completedAt))
     return grouped
@@ -2357,7 +2362,7 @@ function TodoPane({ ctx }) {
         if (!needsPromotion) return true
         return Boolean(await remote.update(task.id, { plan: 'now', status: 'open', inbox: false, waitingOn: null, reviewDate: null, blocker: null }))
       }
-      const hostProfile = canonicalTodoProfile(remote.todoProfile) || host.state.profile.get().trim()
+      const hostProfile = canonicalTodoProfile(PINNED_PROFILE) || canonicalTodoProfile(remote.todoProfile) || resolveProfileOverride(host.state.profile.get())
       workPending.current.add(task.id)
       setWorkingId(task.id)
       let createdSession = null
@@ -2491,7 +2496,7 @@ function TodoPane({ ctx }) {
   }
 
   return jsxs('div', {
-    className: 'flex h-full min-h-0 flex-col text-sm',
+    className: 'flex h-full min-h-0 flex-col bg-(--ui-sidebar-surface-background) text-sm',
     children: [
       jsxs('header', {
         className: 'border-b border-(--ui-stroke-secondary) px-3 py-3',
