@@ -36,6 +36,11 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
         self.assertIn("Start Now", source)
         self.assertIn("expectedRevision: snapshot.revision", source)
         self.assertIn("?envelope=result", source)
+        self.assertIn("const dueThenPriorityThenCreated = (a, b) => {", source)
+        self.assertIn(
+            "return aDue.localeCompare(bDue) || aPriority - bPriority || timeValue(a.createdAt) - timeValue(b.createdAt)",
+            source,
+        )
         self.assertIn("const aPriority = a.priority || 99", source)
         self.assertIn("label: 'P4'", source)
         self.assertIn("PRIORITY_PILL[task.priority]", source)
@@ -56,6 +61,13 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
         self.assertNotIn("agendaQuery", source)
         self.assertNotIn("Start Here", source)
         self.assertNotIn("const hasOpenNow", source)
+
+    def test_todo_pane_uses_the_theme_sidebar_surface(self) -> None:
+        source = PLUGIN_SOURCE.read_text(encoding="utf-8")
+        self.assertIn(
+            "className: 'flex h-full min-h-0 flex-col bg-(--ui-sidebar-surface-background) text-sm'",
+            source,
+        )
 
     def test_task_details_only_send_fields_changed_from_the_opening_snapshot(self) -> None:
         source = PLUGIN_SOURCE.read_text(encoding="utf-8")

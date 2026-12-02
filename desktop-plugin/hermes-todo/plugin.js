@@ -2307,15 +2307,15 @@ function TodoPane({ ctx }) {
     for (const key of ['today', 'tomorrow', 'this-week', 'this-month', 'soon']) {
       grouped[key].sort(byPosition)
     }
-    const dueThenCreated = (a, b) => {
-      const aPriority = a.priority || 99
-      const bPriority = b.priority || 99
+    const dueThenPriorityThenCreated = (a, b) => {
       const aDue = a.dueDate || a.dueAt || '9999'
       const bDue = b.dueDate || b.dueAt || '9999'
-      return aPriority - bPriority || aDue.localeCompare(bDue) || timeValue(a.createdAt) - timeValue(b.createdAt)
+      const aPriority = a.priority || 99
+      const bPriority = b.priority || 99
+      return aDue.localeCompare(bDue) || aPriority - bPriority || timeValue(a.createdAt) - timeValue(b.createdAt)
     }
     for (const key of ['inbox', 'now', 'waiting', 'blocked']) {
-      grouped[key].sort(dueThenCreated)
+      grouped[key].sort(dueThenPriorityThenCreated)
     }
     grouped.done.sort((a, b) => timeValue(b.completedAt) - timeValue(a.completedAt))
     return grouped
@@ -2491,7 +2491,7 @@ function TodoPane({ ctx }) {
   }
 
   return jsxs('div', {
-    className: 'flex h-full min-h-0 flex-col text-sm',
+    className: 'flex h-full min-h-0 flex-col bg-(--ui-sidebar-surface-background) text-sm',
     children: [
       jsxs('header', {
         className: 'border-b border-(--ui-stroke-secondary) px-3 py-3',

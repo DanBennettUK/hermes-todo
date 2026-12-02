@@ -10,6 +10,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - One **Start Now** button replaces **Start now**, **Work with Hermes**, **Resume with Hermes**, and **Open linked session**. It moves the task to Now and starts Hermes on it. A task with an active linked session reopens that session.
+- Inbox, Now, Waiting, and Blocked sort by due date, then priority, then creation time. Category buckets still sort by drag position.
+- The Todo pane background uses the sidebar surface token.
 - Dedicated task sessions are created hidden and opened with `host.openSession` as a Bot workspace tab. The `host.navigate` fallback is gone.
 
 ### Added

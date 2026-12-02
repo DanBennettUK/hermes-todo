@@ -1,7 +1,24 @@
 # Todo Desktop plugin
 
-Choose the profile explicitly and derive its home rather than relying on the
-sticky active profile:
+## macOS Desktop installation
+
+Do not infer the Desktop plugin path from a Linux gateway or Hermes profile.
+In Hermes Desktop, open **Settings -> Plugins -> Open plugins folder** and use
+the local folder that Desktop opens. Install this entire directory so the final
+shape is:
+
+```text
+<Desktop-local-plugins-root>/hermes-todo/plugin.js
+```
+
+Keep exactly one `hermes-todo` directory level. Do not create
+`hermes-todo/hermes-todo/plugin.js`, and do not put the Desktop UI plugin in
+`<gateway-profile>/plugins`. That directory is the server plugin.
+
+## Linux or profile-local Desktop installation
+
+When Desktop and the Hermes profile are on the same machine, choose the profile
+explicitly and derive its home rather than relying on the sticky active profile:
 
 ```bash
 PROFILE=default
