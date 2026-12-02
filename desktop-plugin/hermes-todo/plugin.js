@@ -140,16 +140,93 @@ function pickBotChat(rows, profile) {
   return { registryId: row.id, openId }
 }
 
+// Profile-scoped RPC. host.request goes to the active or default-launch
+// backend, so a chat living on another profile reads as "session not found"
+// (4007). host.requestProfile dials the named profile instead, but only from a
+// route descriptor: on a multi-source registry (Dan's remote is shared-primary
+// with more than one source) a bare profile name is ambiguous and the host
+// throws "requires a route descriptor from host.profileRoutes()". Resolve the
+// route first; when there is no single route, fall back to host.request with
+// the profile stamped in the params, which tui_gateway honours on this socket.
+function activeConnectionId() {
+  try {
+    return typeof host.state?.connectionId?.get === 'function'
+      ? String(host.state.connectionId.get() || '').trim()
+      : ''
+  } catch {
+    return ''
+  }
+}
+
+function isRouteForProfile(route, profile) {
+  return Boolean(
+    route &&
+    typeof route === 'object' &&
+    typeof route.connectionId === 'string' &&
+    route.connectionId.trim() &&
+    (route.profile === profile || route.targetProfile === profile)
+  )
+}
+
+// The one route serving this profile, or null. Null is never a guess: an
+// unknown or ambiguous owner falls back to the socket's own profile routing
+// rather than dialing a connection the user did not pick.
+async function resolveProfileRoute(profile) {
+  if (typeof host.profileRoutes !== 'function') return null
+  let routes
+  try {
+    routes = await host.profileRoutes()
+  } catch {
+    return null
+  }
+  if (!Array.isArray(routes)) return null
+  const named = routes.filter(route => isRouteForProfile(route, profile))
+  if (!named.length) return null
+  const connectionId = activeConnectionId()
+  const onActive = connectionId ? named.filter(route => route.connectionId === connectionId) : []
+  const candidates = onActive.length ? onActive : named
+  // An alias route names the Desktop profile and dials the backend profile it
+  // stands for; prefer it over a second row that only matches the backend name.
+  const aliases = candidates.filter(route => route.profile === profile)
+  const pool = aliases.length ? aliases : candidates
+  return pool.length === 1 ? pool[0] : null
+}
+
+function routeBackendProfile(route, profile) {
+  const target = typeof route?.targetProfile === 'string' ? route.targetProfile.trim() : ''
+  return target || profile
+}
+
+async function requestOnProfile(profile, method, params = {}, route = null) {
+  const scoped = { ...params, profile: route ? routeBackendProfile(route, profile) : profile }
+  if (route && typeof host.requestProfile === 'function') {
+    return host.requestProfile(route, method, scoped)
+  }
+  return host.request(method, scoped)
+}
+
+// Hold the route's pooled socket across resume and submit. Each RPC is its own
+// lease, and a dropped socket reaps the runtime session minted by resume
+// (4001). Never throws: a missing or failed retain must not cancel the post.
+async function retainProfileRoute(route) {
+  if (!route || typeof host.retainProfile !== 'function') return () => {}
+  try {
+    const release = await host.retainProfile(route, { spawnPriority: 'foreground' })
+    return typeof release === 'function' ? release : () => {}
+  } catch {
+    return () => {}
+  }
+}
+
 // Read-only. Fails closed: a failed or empty lookup never reads as "no chat yet".
-async function findBotChat(profile) {
+async function findBotChat(profile, route = null) {
   let response
   try {
-    response = await host.request('session.list', {
-      profile,
+    response = await requestOnProfile(profile, 'session.list', {
       title: BOT_CHAT_TITLE,
       limit: BOT_CHAT_LIST_LIMIT,
       include_hidden: true
-    })
+    }, route)
   } catch (error) {
     throw new Error(`Could not check ${profile}'s ${BOT_CHAT_TITLE} (${errorText(error)}). Not creating a new chat.`, { cause: error })
   }
@@ -2400,16 +2477,28 @@ function TodoPane({ ctx }) {
             return
           }
           // Look up first, so a failed lookup changes nothing on the board.
-          const chat = await findBotChat(profile)
+          // One route for the whole sequence: the lookup, resume and submit
+          // must land on the same backend.
+          const route = await resolveProfileRoute(profile)
+          const chat = await findBotChat(profile, route)
           if (!(await promote())) return
           const handover = buildWorkPrompt({ ...task, plan: 'now', inbox: false }, { botChat: true })
+          // Hold the route's pooled socket across this two-RPC sequence. Each
+          // request is its own lease, and a dropped socket can reap the
+          // runtime session minted by resume (4001). Older Desktops lack this,
+          // and the params.profile fallback has no route to retain.
+          const release = await retainProfileRoute(route)
           try {
-            const resumed = await host.request('session.resume', { session_id: chat.openId })
+            const resumed = await requestOnProfile(profile, 'session.resume', { session_id: chat.openId }, route)
             const runtimeId = resumed?.session_id || chat.openId
-            await host.request('prompt.submit', { session_id: runtimeId, text: handover, queued: true })
+            await requestOnProfile(profile, 'prompt.submit', { session_id: runtimeId, text: handover, queued: true }, route)
           } catch (postError) {
             host.notifyError(postError, `Could not post to ${profile}'s ${BOT_CHAT_TITLE}. The task is in Now but nothing was sent`)
             return
+          } finally {
+            // Release is cleanup for a sequence that may already have posted.
+            // It must not turn a delivered handover into a reported failure.
+            try { release() } catch {}
           }
           try {
             await openStoredSessionTab(chat.openId, { profile, tabTitle: BOT_CHAT_TITLE, hydrate: true })
