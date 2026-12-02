@@ -5,6 +5,17 @@ All notable changes to Hermes Todo are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- One **Start Now** button replaces **Start now**, **Work with Hermes**, **Resume with Hermes**, and **Open linked session**. It moves the task to Now and starts Hermes on it. A task with an active linked session reopens that session.
+- Dedicated task sessions are created hidden and opened with `host.openSession` as a Bot workspace tab. The `host.navigate` fallback is gone.
+
+### Added
+
+- Bot mode. **Toggle Todo bot mode** in the command palette, or the footer button, makes Start Now post a queued handover into the profile's existing hidden `Bot Chat` and open it. It never creates a session and never links the shared chat to a task. The profile comes from the `bot-mode-profile` storage key, then `HERMES_TODO_PROFILE`, then `eevee`.
+
 ## [0.2.1] - 2026-10-16
 
 ### Fixed

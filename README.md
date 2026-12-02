@@ -10,13 +10,13 @@ For positional reorder requests, `afterId` and `beforeId` identify the immediate
 - Plan: **Now**, **Today**, and **Later**, with at most one open Now task. Plan is separate from the category bucket.
 - Status: **Open**, **Waiting**, **Blocked**, and **Done**. Completion in the pane asks for a second click.
 - Subtask checklists on a parent task, stored with the task and edited from the desktop **Subs** tab.
-- Inbox capture that never claims **Now** without an explicit **Start now** action.
+- Inbox capture that never claims **Now** without an explicit **Start Now** action.
 - Durable brief, next action, closure condition, waiting/blocking context, review date, owner, approval, and bounded artefact/evidence fields.
 - One Board view with category buckets, plan, due-date grouping, and P1 to P4 priority pills.
 - A tabbed task editor (**Work**, **Plan**, **Wait**, **Subs**, **More**) that saves while you edit.
 - **Show Todo** in the command palette opens the pane.
 - Append-only machine-readable task history and truthful closure notes/evidence.
-- **Work with Hermes** persists the linked stored-session ID and resumes it instead of creating a duplicate.
+- **Start Now** is the one start button on an open task. It moves the task to **Now** and starts Hermes on it, either in a dedicated hidden session that stays linked to the task (the stored-session ID is persisted and reopened instead of creating a duplicate) or, with **bot mode** on, in the profile's existing **Bot Chat**. See "Start Now and bot mode".
 - All-day or timed due dates, 5 to 480 minute estimates, projects, priorities P1 to P4, legacy recurrence notes, and deterministic recurrence occurrences.
 - Agent-writable `hermes todo` CLI, namespaced REST backend, and `todo_board` agent tool. Reads include search, agenda, and history. Mutations return the full board by default, or a compact result when you ask for one. A stale revision is a conflict.
 - Optional one-time import from plugin-local legacy board storage or a JSON file.
@@ -33,7 +33,7 @@ session:
 - **Artefacts** for meeting notes, source pages, files or other links to inspect
 - **Waiting/blocking context** when progress depends on another person or condition
 
-**Work with Hermes** includes those work-relevant fields in the initial prompt.
+**Start Now** includes those work-relevant fields in the initial prompt, in both a dedicated session and Bot Chat.
 It deliberately does not copy private `sourcePayload` metadata or append-only
 closure history into the prompt. The title can therefore stay readable while
 the session still receives the useful handover.
@@ -194,6 +194,24 @@ hermes --profile "$PROFILE" todo list | python3 -c \
   'import json,sys; d=json.load(sys.stdin); print({"tasks": len(d["tasks"]), "revision": d["revision"]})'
 ```
 
+## Start Now and bot mode
+
+Every open task has one **Start Now** button. It moves the task to **Now**, clears its inbox, waiting and blocker state, and starts Hermes on it. What happens next depends on **bot mode**.
+
+**Bot mode off (default).** Start Now creates a dedicated session, hidden from the sidebar, links its stored-session ID to the task, sends the task handover, and opens the session as a tab in the Bot workspace. If the task already has an active linked session, Start Now moves the task to Now (when it is open) and reopens that session. It never starts a second one. Opening a session uses `host.openSession`; there is no path-navigation fallback, so a Desktop without it shows an "Update Hermes Desktop" message.
+
+**Bot mode on.** Start Now posts the handover into the profile's existing **Bot Chat** and opens it:
+
+1. It looks up the profile's hidden session titled exactly `Bot Chat` with `session.list` (`include_hidden`, exact `title`).
+2. It moves the task to Now.
+3. It resumes that session, sends the handover with `prompt.submit` and `queued: true` (a plain submit fails with 4009 while the bot is busy), then opens it with `host.openSession`.
+
+Bot mode never creates a session. If the lookup fails, finds nothing, finds a title that is not exactly `Bot Chat`, or finds two different chats, Start Now shows an error and leaves the task where it was. It does not link the shared Bot Chat to the task, because a shared id would block later dedicated starts. A task that already has an active linked session reopens that session instead of posting to Bot Chat.
+
+Turn bot mode on or off with **Toggle Todo bot mode** in the command palette, or with the **Bot mode** button in the pane footer. The choice is saved in the plugin's `ctx.storage` and survives reloads.
+
+Bot mode never follows the ambient Desktop profile. It uses, in order, a profile saved under the `bot-mode-profile` storage key, the profile the board is pinned to with `HERMES_TODO_PROFILE`, then `eevee`. The footer shows the profile in use.
+
 ## Pin Todo to one Hermes profile
 
 Set `HERMES_TODO_PROFILE` when the Todo board should stay on one profile while the Hermes process is using another. Leave the variable unset, or set it to spaces only, to keep the previous behavior. Todo then uses the active Hermes home. When Hermes provides a home resolver, that resolver is the active home. Otherwise Todo uses `HERMES_HOME`, or `~/.hermes` when `HERMES_HOME` is also unset.
@@ -202,7 +220,7 @@ The value is a profile id. `default` is the Hermes root, the same directory `her
 
 The named profile directory must already exist. Todo does not create a profile.
 
-The server plugin, the `hermes todo` command, and the `todo_board` tool open that profile's `hermes-todo/todo.sqlite3`. The Desktop pane reads and writes the same database through the profile backend it is connected to. Board responses include `todoProfile`. The pane footer shows that id after **Shared with Hermes**, and **Work with Hermes** starts the session on that profile. A missing profile or an invalid id returns an error and does not create a directory.
+The server plugin, the `hermes todo` command, and the `todo_board` tool open that profile's `hermes-todo/todo.sqlite3`. The Desktop pane reads and writes the same database through the profile backend it is connected to. Board responses include `todoProfile`. The pane footer shows that id after **Shared with Hermes**, and **Start Now** starts a dedicated session on that profile. A missing profile or an invalid id returns an error and does not create a directory.
 
 Set the variable on the Hermes process that serves the Desktop profile. Then choose **Save and Reconnect** so that process starts again. Reloading the renderer does not read a new value.
 

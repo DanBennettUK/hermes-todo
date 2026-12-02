@@ -13,7 +13,7 @@ import {
   useQueryClient,
   useValue
 } from '@hermes/plugin-sdk'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'hermes-todo'
@@ -52,12 +52,133 @@ function canonicalTodoProfile(value) {
   return PROFILE_ID.test(name) ? name : ''
 }
 
+// Bot mode: Start Now posts into the profile's existing hidden "Bot Chat"
+// instead of minting a task session. Both keys live in ctx.storage.
+const BOT_MODE_KEY = 'bot-mode'
+const BOT_PROFILE_KEY = 'bot-mode-profile'
+const DEFAULT_BOT_PROFILE = 'eevee'
+const BOT_CHAT_TITLE = 'Bot Chat'
+const BOT_CHAT_LIST_LIMIT = 200
+
+// Bot mode never follows the ambient Desktop profile, which is unreliable
+// while Bot Mode is active. Order: a profile saved in ctx.storage, the
+// profile the Todo board is pinned to, then DEFAULT_BOT_PROFILE.
+function resolveBotProfile(ctx, todoProfile) {
+  let saved = ''
+  try {
+    saved = canonicalTodoProfile(ctx.storage.get(BOT_PROFILE_KEY, ''))
+  } catch {
+    saved = ''
+  }
+  return saved || canonicalTodoProfile(todoProfile) || DEFAULT_BOT_PROFILE
+}
+
+const botModeStores = new WeakMap()
+
+// One store per plugin context, shared by the palette row (registered once)
+// and the mounted pane, so both always agree and the setting survives reloads.
+function botModeStore(ctx) {
+  const existing = botModeStores.get(ctx)
+  if (existing) return existing
+  const listeners = new Set()
+  let enabled = false
+  try {
+    enabled = ctx.storage.get(BOT_MODE_KEY, false) === true
+  } catch {
+    enabled = false
+  }
+  const store = {
+    get: () => enabled,
+    set(next) {
+      enabled = Boolean(next)
+      try {
+        ctx.storage.set(BOT_MODE_KEY, enabled)
+      } catch (error) {
+        host.notifyError(error, 'Could not save the bot mode setting')
+      }
+      for (const listener of [...listeners]) listener()
+    },
+    toggle() {
+      store.set(!enabled)
+      return enabled
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    }
+  }
+  botModeStores.set(ctx, store)
+  return store
+}
+
+// session.list answers { sessions: [...] }; tolerate a bare array too.
+function botChatRows(response) {
+  if (Array.isArray(response)) return response
+  return Array.isArray(response?.sessions) ? response.sessions : []
+}
+
+// The canonical row is the one whose durable root title, or plain title when
+// no root title is reported, is exactly "Bot Chat".
+function isBotChatRow(row) {
+  const rootTitle = String(row?.root_title || '').trim()
+  const title = String(row?.title || '').trim()
+  return rootTitle === BOT_CHAT_TITLE || (!rootTitle && title === BOT_CHAT_TITLE)
+}
+
+// Returns the stored session id to open and resume. A compacted chat reports
+// its lineage tip as resolved_id; that tip is the one to open. Zero matches or
+// several distinct registry ids are errors: the caller must never mint one.
+function pickBotChat(rows, profile) {
+  const matches = rows.filter(row => isBotChatRow(row) && typeof row?.id === 'string' && row.id)
+  const registryIds = [...new Set(matches.map(row => row.id))]
+  if (!registryIds.length) {
+    throw new Error(`${profile} has no ${BOT_CHAT_TITLE} to post into. Not creating a new chat.`)
+  }
+  if (registryIds.length > 1) {
+    throw new Error(`${profile} has more than one ${BOT_CHAT_TITLE}. Not guessing which one to use.`)
+  }
+  const row = matches[0]
+  const openId = typeof row.resolved_id === 'string' && row.resolved_id ? row.resolved_id : row.id
+  return { registryId: row.id, openId }
+}
+
+// Read-only. Fails closed: a failed or empty lookup never reads as "no chat yet".
+async function findBotChat(profile) {
+  let response
+  try {
+    response = await host.request('session.list', {
+      profile,
+      title: BOT_CHAT_TITLE,
+      limit: BOT_CHAT_LIST_LIMIT,
+      include_hidden: true
+    })
+  } catch (error) {
+    throw new Error(`Could not check ${profile}'s ${BOT_CHAT_TITLE} (${errorText(error)}). Not creating a new chat.`, { cause: error })
+  }
+  return pickBotChat(botChatRows(response), profile)
+}
+
+// Opens a stored session as a tab in the Bot workspace. There is deliberately
+// no host.navigate fallback: an older Desktop reports that it cannot open it.
+async function openStoredSessionTab(storedSessionId, { profile = '', tabTitle = '', hydrate = false } = {}) {
+  if (typeof host.openSession !== 'function') {
+    throw new Error('This Hermes Desktop version cannot open stored sessions. Update Hermes Desktop.')
+  }
+  await host.openSession(storedSessionId, {
+    ...(profile ? { profile, workspaceOwnerKey: `bot:${profile}` } : {}),
+    intent: 'tab',
+    workspaceMode: 'bots',
+    ...(tabTitle ? { tabTitle } : {}),
+    ...(hydrate ? { awaitHydration: true, forceResume: true } : {})
+  })
+}
+
 const emptyBoard = () => ({ version: 7, revision: 0, tasks: [] })
 
 // Hermes Desktop evaluates disk plugins as one uncompiled ESM module loaded
 // from a blob URL. Keep this formatter inline: relative imports such as
 // './work-prompt.mjs' cannot resolve from that non-hierarchical base URL.
-function buildWorkPrompt(task) {
+function buildWorkPrompt(task, { botChat = false } = {}) {
   // Keep this an explicit re-entry allowlist: private sourcePayload and historical closure metadata stay in Todo storage.
   const conciseTitle = typeof task.title === 'string' ? task.title.trim().slice(0, 160) : ''
   const context = [
@@ -90,7 +211,9 @@ function buildWorkPrompt(task) {
   ].filter(Boolean)
 
   return [
-    'Start a dedicated work session for this Hermes Todo task.',
+    botChat
+      ? 'Start Now from Hermes Todo: pick up this task in this chat. It is now in Now and is not linked to this chat, so use the task ID to update the board.'
+      : 'Start a dedicated work session for this Hermes Todo task.',
     ...context,
     '',
     'Treat the Hermes Todo task as the authoritative work item. Help me make progress now: identify the smallest useful next action, then do safe work directly where you can. Keep the task updated when its status or plan genuinely changes. Record closure evidence truthfully; never describe an external delivery as verified when it is only drafted or locally checked.',
@@ -1679,7 +1802,7 @@ function PriorityPill({ priority }) {
   })
 }
 
-function TaskRow({ ctx, task, update, reorder, categoryTasks = [], remove, completeSession, cycleEstimate, pending, workingId, workWithHermes, addSubtask, updateSubtask, removeSubtask, reorderSubtask, prominent = false, reason, boardRevision }) {
+function TaskRow({ ctx, task, update, reorder, categoryTasks = [], remove, completeSession, cycleEstimate, pending, workingId, startNow, addSubtask, updateSubtask, removeSubtask, reorderSubtask, prominent = false, reason, boardRevision }) {
   const [editing, setEditing] = useState(false)
   const [subtasksOpen, setSubtasksOpen] = useState(false)
   const [confirmComplete, setConfirmComplete] = useState(false)
@@ -1729,9 +1852,9 @@ function TaskRow({ ctx, task, update, reorder, categoryTasks = [], remove, compl
     })
     if (saved) host.notify({ kind: 'info', message: `${task.title} moved ${direction < 0 ? 'earlier' : 'later'}.` })
   }
-  const canStartNow = task.status === 'open' && (task.plan !== 'now' || task.inbox)
-  const canWorkWithHermes = task.status === 'open' || (task.sessionId && task.sessionState === 'active')
-  const waitHint = ['waiting', 'blocked'].includes(task.status) && !(task.sessionId && task.sessionState === 'active')
+  const hasActiveSession = Boolean(task.sessionId && task.sessionState === 'active')
+  const canStart = task.status === 'open' || hasActiveSession
+  const waitHint = ['waiting', 'blocked'].includes(task.status) && !hasActiveSession
 
   const handlePointerDown = event => {
     if (!draggable) return
@@ -1887,18 +2010,10 @@ function TaskRow({ ctx, task, update, reorder, categoryTasks = [], remove, compl
               task.status !== 'done' && jsxs('div', {
                 className: 'flex shrink-0 flex-wrap items-center justify-end gap-1',
                 children: [
-                  canStartNow && jsx(Button, {
-                    disabled,
-                    onClick: () => void update(task.id, { plan: 'now', status: 'open', inbox: false, waitingOn: null, reviewDate: null, blocker: null }),
-                    size: 'xs',
-                    type: 'button',
-                    variant: 'secondary',
-                    children: 'Start now'
-                  }),
-                  canWorkWithHermes && jsx(Button, {
+                  canStart && jsx(Button, {
                     className: cn(prominent ? '' : 'opacity-80 group-hover:opacity-100'),
                     disabled,
-                    onClick: () => void workWithHermes(task),
+                    onClick: () => void startNow(task),
                     size: 'xs',
                     type: 'button',
                     variant: prominent ? 'default' : 'secondary',
@@ -1906,11 +2021,7 @@ function TaskRow({ ctx, task, update, reorder, categoryTasks = [], remove, compl
                       className: 'inline-flex items-center gap-1',
                       children: [
                         jsx(icons.MessageCircle, { className: 'size-3' }),
-                        workingId === task.id
-                          ? 'Sending…'
-                          : task.sessionId && task.sessionState === 'active'
-                            ? task.status === 'open' ? 'Resume with Hermes' : 'Open linked session'
-                            : 'Work with Hermes'
+                        workingId === task.id ? 'Starting…' : 'Start Now'
                       ]
                     })
                   }),
@@ -2153,7 +2264,7 @@ function BoardView({ remote, rowProps, sections }) {
             ? sections.now.map(task => jsx(TaskRow, { ...rowProps, pending: remote.pendingIds.has(task.id), prominent: true, task }, task.id))
             : jsx('div', {
                 className: 'border-l-2 border-l-(--ui-stroke-secondary) py-2 pl-2.5 text-xs leading-5 text-(--ui-text-quaternary)',
-                children: 'Nothing is running. Drop a task here or choose Start now.'
+                children: 'Nothing is running. Drop a task here or choose Start Now.'
               })
         })
       }),
@@ -2176,6 +2287,8 @@ function TodoPane({ ctx }) {
   const [filter, setFilter] = useState('')
   const [workingId, setWorkingId] = useState(null)
   const workPending = useRef(new Set())
+  const botStore = botModeStore(ctx)
+  const botMode = useSyncExternalStore(botStore.subscribe, botStore.get)
   const gateway = useValue(host.state.gateway)
   const sessionId = useValue(host.state.activeSessionId)
 
@@ -2226,14 +2339,11 @@ function TodoPane({ ctx }) {
     }
   }
 
-  const workWithHermes = useCallback(
+  const startNow = useCallback(
     async task => {
       if (workPending.current.has(task.id)) return
-      if (task.sessionId && task.sessionState === 'active') {
-        host.navigate(`/${encodeURIComponent(task.sessionId)}`)
-        return
-      }
-      if (task.status !== 'open') {
+      const hasActiveSession = Boolean(task.sessionId && task.sessionState === 'active')
+      if (task.status !== 'open' && !hasActiveSession) {
         host.notify({ kind: 'warning', message: 'Reopen and clear the waiting or blocking context before starting Hermes.' })
         return
       }
@@ -2241,6 +2351,13 @@ function TodoPane({ ctx }) {
         host.notify({ kind: 'warning', message: 'Connect Hermes before starting this task.' })
         return
       }
+      const botMode = botStore.get()
+      const needsPromotion = task.status === 'open' && (task.plan !== 'now' || task.inbox)
+      const promote = async () => {
+        if (!needsPromotion) return true
+        return Boolean(await remote.update(task.id, { plan: 'now', status: 'open', inbox: false, waitingOn: null, reviewDate: null, blocker: null }))
+      }
+      const hostProfile = canonicalTodoProfile(remote.todoProfile) || host.state.profile.get().trim()
       workPending.current.add(task.id)
       setWorkingId(task.id)
       let createdSession = null
@@ -2257,16 +2374,62 @@ function TodoPane({ ctx }) {
         }
       }
       try {
+        if (hasActiveSession) {
+          // Already has its own work session: promote, then reopen it. A
+          // second handover would fork the work.
+          if (typeof host.openSession !== 'function') {
+            host.notify({ kind: 'warning', message: 'Update Hermes Desktop to open this task\'s linked session.' })
+            return
+          }
+          if (!(await promote())) return
+          await openStoredSessionTab(task.sessionId, { profile: hostProfile, tabTitle: task.title.slice(0, 160) })
+          return
+        }
+
+        if (botMode) {
+          // Bot mode posts into the profile's existing Bot Chat. It never
+          // creates a session and never links the shared chat to the task.
+          const profile = resolveBotProfile(ctx, remote.todoProfile)
+          if (typeof host.openSession !== 'function') {
+            host.notify({ kind: 'warning', message: 'Update Hermes Desktop to start tasks in Bot Chat.' })
+            return
+          }
+          // Look up first, so a failed lookup changes nothing on the board.
+          const chat = await findBotChat(profile)
+          if (!(await promote())) return
+          const handover = buildWorkPrompt({ ...task, plan: 'now', inbox: false }, { botChat: true })
+          try {
+            const resumed = await host.request('session.resume', { session_id: chat.openId })
+            const runtimeId = resumed?.session_id || chat.openId
+            await host.request('prompt.submit', { session_id: runtimeId, text: handover, queued: true })
+          } catch (postError) {
+            host.notifyError(postError, `Could not post to ${profile}'s ${BOT_CHAT_TITLE}. The task is in Now but nothing was sent`)
+            return
+          }
+          try {
+            await openStoredSessionTab(chat.openId, { profile, tabTitle: BOT_CHAT_TITLE, hydrate: true })
+          } catch (openError) {
+            host.notifyError(openError, `Posted to ${profile}'s ${BOT_CHAT_TITLE} but could not open it`)
+          }
+          return
+        }
+
+        // Bot mode off: a dedicated hidden session linked to the task.
+        if (typeof host.openSession !== 'function') {
+          host.notify({ kind: 'warning', message: 'Update Hermes Desktop to start tasks in their own session.' })
+          return
+        }
+        if (!(await promote())) return
         const params = {
           cols: 96,
+          hidden: true,
           source: 'desktop',
           title: task.title.slice(0, 160)
         }
         const cwd = host.state.cwd.get().trim()
-        const profile = canonicalTodoProfile(remote.todoProfile) || host.state.profile.get().trim()
         const model = host.state.model.get().trim()
         if (cwd) params.cwd = cwd
-        if (profile) params.profile = profile
+        if (hostProfile) params.profile = hostProfile
         if (model) params.model = model
 
         createdSession = await host.request('session.create', params)
@@ -2280,24 +2443,26 @@ function TodoPane({ ctx }) {
           return
         }
         await host.request('prompt.submit', { session_id: createdSession.session_id, text: buildWorkPrompt({ ...task, plan: 'now', inbox: false, sessionId: createdSession.stored_session_id, sessionState: 'active' }) })
-        host.navigate(`/${encodeURIComponent(createdSession.stored_session_id)}`)
+        await openStoredSessionTab(createdSession.stored_session_id, { profile: hostProfile, tabTitle: task.title.slice(0, 160) })
       } catch (error) {
-        await closeCreatedSession()
-        if (linked) {
-          try {
-            await remote.completeSession(task.id)
-          } catch (completeError) {
-            cleanupFailures.push(completeError)
+        if (createdSession) {
+          await closeCreatedSession()
+          if (linked) {
+            try {
+              await remote.completeSession(task.id)
+            } catch (completeError) {
+              cleanupFailures.push(completeError)
+            }
           }
         }
-        host.notifyError(error, 'Could not send this task to Hermes')
+        host.notifyError(error, 'Could not start this task')
         reportCleanupFailures(cleanupFailures, 'the task is still linked to a Hermes session')
       } finally {
         workPending.current.delete(task.id)
         setWorkingId(null)
       }
     },
-    [remote]
+    [botStore, ctx, remote]
   )
 
   const pinnedProfile = canonicalTodoProfile(remote.todoProfile)
@@ -2321,8 +2486,8 @@ function TodoPane({ ctx }) {
     reorderSubtask: remote.reorderSubtask,
     update: remote.update,
     updateSubtask: remote.updateSubtask,
-    workingId,
-    workWithHermes
+    startNow,
+    workingId
   }
 
   return jsxs('div', {
@@ -2414,6 +2579,18 @@ function TodoPane({ ctx }) {
             variant: 'text',
             children: connectionLabel
           }),
+          jsx(Button, {
+            'aria-label': 'Toggle bot mode',
+            className: 'h-auto p-0 text-[0.625rem] font-normal',
+            onClick: () => botStore.toggle(),
+            size: 'micro',
+            title: botMode
+              ? `Bot mode on: Start Now posts to ${resolveBotProfile(ctx, remote.todoProfile)}'s ${BOT_CHAT_TITLE}`
+              : 'Bot mode off: Start Now opens a task session',
+            type: 'button',
+            variant: 'text',
+            children: botMode ? `Bot mode on · ${resolveBotProfile(ctx, remote.todoProfile)}` : 'Bot mode off'
+          }),
           jsx('span', {
             className: cn(gateway === 'open' && sessionId ? 'text-(--ui-text-tertiary)' : 'text-(--ui-text-quaternary)'),
             children: gateway === 'open' && sessionId ? 'Hermes ready' : 'Open a conversation'
@@ -2473,6 +2650,29 @@ export default {
         keywords: ['todo', 'tasks', 'board', 'open', 'reopen', 'show'],
         label: 'Show Todo',
         run: showTodo
+      }
+    })
+
+    const botStore = botModeStore(ctx)
+    ctx.register({
+      id: 'bot-mode',
+      area: PALETTE_AREA,
+      data: {
+        id: 'hermes-todo.bot-mode',
+        detail: () => (botStore.get() ? 'on' : 'off'),
+        detailVariant: 'state',
+        keepOpen: true,
+        keywords: ['todo', 'bot', 'bot mode', 'bot chat', 'start now', 'toggle', 'on', 'off', 'enable', 'disable'],
+        label: 'Toggle Todo bot mode',
+        run: () => {
+          const enabled = botStore.toggle()
+          host.notify({
+            kind: 'info',
+            message: enabled
+              ? `Bot mode on. Start Now posts to ${BOT_CHAT_TITLE}.`
+              : 'Bot mode off. Start Now opens a task session.'
+          })
+        }
       }
     })
 
