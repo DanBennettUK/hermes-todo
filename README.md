@@ -202,9 +202,11 @@ Every open task has one **Start Now** button. It moves the task to **Now**, clea
 
 **Bot mode on.** Start Now posts the handover into the profile's existing **Bot Chat** and opens it:
 
-1. It looks up the profile's hidden session titled exactly `Bot Chat` with `session.list` (`include_hidden`, exact `title`).
+1. It resolves the one credential-free route for the profile from `host.profileRoutes()`, then looks up the profile's hidden session titled exactly `Bot Chat` with `session.list` (`include_hidden`, exact `title`) through `host.requestProfile` on that route.
 2. It moves the task to Now.
-3. It resumes that session, sends the handover with `prompt.submit` and `queued: true` (a plain submit fails with 4009 while the bot is busy), then opens it with `host.openSession`.
+3. It resumes that session, sends the handover with `prompt.submit` and `queued: true` (a plain submit fails with 4009 while the bot is busy), then opens it with `host.openSession`. The resume and submit pair is held open with `host.retainProfile` and released in a `finally`.
+
+It never passes a bare profile name to `host.requestProfile`: on a multi-source Desktop such as a shared-primary remote, a profile name alone is ambiguous and the host rejects it with "requires a route descriptor from host.profileRoutes()". When the host lacks the route or request-profile APIs, or no single route matches the profile, Start Now falls back to `host.request` with `profile` stamped in the params for the lookup, resume and submit, which the gateway honours on that socket. It never guesses a connection when two routes serve the same name.
 
 Bot mode never creates a session. If the lookup fails, finds nothing, finds a title that is not exactly `Bot Chat`, or finds two different chats, Start Now shows an error and leaves the task where it was. It does not link the shared Bot Chat to the task, because a shared id would block later dedicated starts. A task that already has an active linked session reopens that session instead of posting to Bot Chat.
 

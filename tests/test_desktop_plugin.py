@@ -228,19 +228,41 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
         end = source.index("// Bot mode off: a dedicated hidden session")
         branch = source[start:end]
 
-        self.assertIn("findBotChat(profile)", branch)
+        self.assertIn("const route = await resolveProfileRoute(profile)", branch)
+        self.assertIn("findBotChat(profile, route)", branch)
         self.assertIn("'session.resume'", branch)
         self.assertIn("'prompt.submit'", branch)
         self.assertIn("queued: true", branch)
+        self.assertIn("retainProfileRoute(route)", branch)
+        self.assertIn("finally", branch)
+        self.assertIn("release()", branch)
         self.assertIn("openStoredSessionTab(chat.openId", branch)
         self.assertNotIn("session.create", branch)
         self.assertNotIn("linkSession", branch)
-        self.assertLess(branch.index("findBotChat(profile)"), branch.index("promote()"))
+        self.assertLess(branch.index("findBotChat(profile, route)"), branch.index("promote()"))
         self.assertLess(branch.index("'prompt.submit'"), branch.index("openStoredSessionTab("))
+        # The route, not a bare profile string, is what requestProfile and
+        # retainProfile receive on a multi-source registry.
+        for call in ("'session.resume'", "'prompt.submit'"):
+            self.assertIn(f"{call}, ", branch)
+        self.assertIn("}, route)", branch)
+
+        routing = source[source.index("async function resolveProfileRoute("):source.index("// Read-only. Fails closed")]
+        # Preferred path: a credential-free descriptor from host.profileRoutes().
+        self.assertIn("typeof host.profileRoutes !== 'function'", routing)
+        self.assertIn("host.profileRoutes()", routing)
+        self.assertIn("host.requestProfile(route, method, scoped)", routing)
+        # Fallback: the profile stamped in the params on the active socket.
+        self.assertIn("return host.request(method, scoped)", routing)
+        self.assertIn("profile: route ? routeBackendProfile(route, profile) : profile", routing)
+        # A single matching route or nothing; never dial a guessed connection.
+        self.assertIn("return pool.length === 1 ? pool[0] : null", routing)
+        self.assertIn("spawnPriority: 'foreground'", routing)
 
         lookup = source[source.index("async function findBotChat("):source.index("// Opens a stored session as a tab")]
         self.assertIn("include_hidden: true", lookup)
         self.assertIn("title: BOT_CHAT_TITLE", lookup)
+        self.assertIn("}, route)", lookup)
         self.assertNotIn("session.create", lookup)
 
         opener = source[source.index("async function openStoredSessionTab("):source.index("const emptyBoard")]
