@@ -16,7 +16,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
-- Bot mode. **Toggle Todo bot mode** in the command palette, or the footer button, makes Start Now post a queued handover into the profile's existing hidden `Bot Chat` and open it. It never creates a session and never links the shared chat to a task. The profile comes from the `bot-mode-profile` storage key, then `HERMES_TODO_PROFILE`, then `eevee`.
+- Bot mode. **Toggle Todo bot mode** in the command palette, or the footer button, makes Start Now post a queued handover into the profile's existing hidden `Bot Chat` and open it. It never creates a session and never links the shared chat to a task. The profile comes from the `bot-mode-profile` storage key, then desktop `PINNED_PROFILE`, then `HERMES_TODO_PROFILE`, then `eevee`.
+- Desktop `PINNED_PROFILE`. Leave it empty and board and history query keys follow the ambient profile. Set a profile id and those keys, plus Start Now's board pin, use that id. The server `HERMES_TODO_PROFILE` pin still chooses the database.
 
 ## [0.2.1] - 2026-10-16
 

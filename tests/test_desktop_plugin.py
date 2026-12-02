@@ -485,6 +485,65 @@ console.log(JSON.stringify({
         self.assertLess(guard, remove, "the delete guard must be set before awaiting the delete")
         self.assertIn("deletedRef.current = false", source)
 
+    def test_pinned_profile_override_wins_over_the_ambient_profile(self) -> None:
+        source = PLUGIN_SOURCE.read_text(encoding="utf-8")
+
+        self.assertIn("const PINNED_PROFILE = ''", source)
+        self.assertIn("function resolveProfileOverride(ambient)", source)
+        self.assertIn("const activeProfile = resolveProfileOverride(ambientProfile)", source)
+        self.assertIn(
+            "const activeProfile = resolveProfileOverride(useValue(host.state.profile))",
+            source,
+        )
+        self.assertIn("resolveProfileOverride(host.state.profile.get())", source)
+        self.assertIn(
+            "const hostProfile = canonicalTodoProfile(PINNED_PROFILE) || canonicalTodoProfile(remote.todoProfile) || resolveProfileOverride(host.state.profile.get())",
+            source,
+        )
+        self.assertIn(
+            "return saved || canonicalTodoProfile(PINNED_PROFILE) || canonicalTodoProfile(todoProfile) || DEFAULT_BOT_PROFILE",
+            source,
+        )
+        self.assertEqual(source.count("host.state.profile.get()"), 1)
+        self.assertEqual(source.count("useValue(host.state.profile)"), 2)
+
+    def test_pinned_profile_override_resolves_before_reading_the_ambient_profile(self) -> None:
+        node_script = """
+        import { readFileSync } from 'node:fs'
+        const source = readFileSync('./desktop-plugin/hermes-todo/plugin.js', 'utf8').replace(/\\r\\n/g, '\\n')
+        const pin = source.match(/const PINNED_PROFILE = '(.*)'/)
+        const start = source.indexOf('function resolveProfileOverride(ambient) {')
+        const end = source.indexOf('\\n}\\n\\nfunction legacyDimensions', start)
+        if (!pin || start < 0 || end < 0) throw new Error('pinned profile helper not found')
+        const body = source.slice(start, end + 2)
+        const evaluate = pinValue => {
+            const resolveProfileOverride = new Function(
+                `const PINNED_PROFILE = ${JSON.stringify(pinValue)};${body}; return resolveProfileOverride`
+            )()
+            return {
+                pinned: resolveProfileOverride('other'),
+                ambient: resolveProfileOverride('  ambient  '),
+                missing: resolveProfileOverride(undefined)
+            }
+        }
+        process.stdout.write(JSON.stringify({ shipped: evaluate(pin[1]), pinned: evaluate('eevee') }))
+        """
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script],
+            cwd=PLUGIN_SOURCE.parents[2],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "shipped": {"pinned": "other", "ambient": "ambient", "missing": ""},
+                "pinned": {"pinned": "eevee", "ambient": "eevee", "missing": "eevee"},
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

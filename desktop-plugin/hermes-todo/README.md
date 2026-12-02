@@ -32,6 +32,30 @@ The disk loader executes `plugin.js` as one uncompiled ESM module from a blob
 URL. Keep the runtime implementation in `plugin.js`; do not add relative
 imports such as `./work-prompt.mjs`, because that base URL is not hierarchical.
 
+## Pinned profile override
+
+Desktop bot mode does not scope the ambient `host.state.profile` to the profile
+this pane serves. `plugin.js` carries an explicit pin:
+
+```js
+const PINNED_PROFILE = ''
+```
+
+Leave it empty to keep the previous cache-key behaviour. Board and history
+queries follow the ambient profile. Set it to a profile id such as `'eevee'`
+to pin those query keys to that id. After you edit the pin, choose **Reload
+desktop plugins** so the renderer evaluates `plugin.js` again.
+
+Start Now uses that pin when it names a profile. Otherwise a dedicated session
+uses the server profile on the board (`HERMES_TODO_PROFILE`, returned as
+`todoProfile`), then the ambient profile. Bot mode never uses the ambient
+profile. It uses the `bot-mode-profile` storage key, then this pin, then
+`todoProfile`, then `eevee`.
+
+The server pin still chooses the database. Set `HERMES_TODO_PROFILE` to the
+same id when you set `PINNED_PROFILE`. The repository README has the id rules.
+Leave the variable unset to keep the active profile home.
+
 Install and enable the matching server plugin in the same profile first. Then:
 
 1. select that profile in Hermes Desktop;
@@ -41,7 +65,7 @@ Install and enable the matching server plugin in the same profile first. Then:
    and starts a fresh process that mounts the Python API routes;
 4. require **Shared with Hermes** and a matching profile-explicit CLI count.
 
-To keep this pane on one profile while Desktop is connected to another, set `HERMES_TODO_PROFILE` for the Hermes process that serves the pane, then choose **Save and Reconnect**. The footer shows that profile id after **Shared with Hermes**. Leave the variable unset to keep the active profile. The repository README has the id rules.
+To keep the board database on one profile while Desktop is connected to another, set `HERMES_TODO_PROFILE` for the Hermes process that serves the pane, then choose **Save and Reconnect**. The footer shows that profile id after **Shared with Hermes**. Leave the variable unset to keep the active profile. The repository README has the id rules. When `PINNED_PROFILE` names a profile, session routing follows that id. See [Pinned profile override](#pinned-profile-override).
 
 Reloading Desktop plugins only reloads this JavaScript file. Restarting the
 messaging gateway is unrelated and does not activate Todo's Desktop API.

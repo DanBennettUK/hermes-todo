@@ -210,7 +210,7 @@ Bot mode never creates a session. If the lookup fails, finds nothing, finds a ti
 
 Turn bot mode on or off with **Toggle Todo bot mode** in the command palette, or with the **Bot mode** button in the pane footer. The choice is saved in the plugin's `ctx.storage` and survives reloads.
 
-Bot mode never follows the ambient Desktop profile. It uses, in order, a profile saved under the `bot-mode-profile` storage key, the profile the board is pinned to with `HERMES_TODO_PROFILE`, then `eevee`. The footer shows the profile in use.
+Bot mode never follows the ambient Desktop profile. It uses, in order, a profile saved under the `bot-mode-profile` storage key, `PINNED_PROFILE` in the desktop plugin when that constant names a profile, the profile the board is pinned to with `HERMES_TODO_PROFILE`, then `eevee`. The footer shows the profile in use.
 
 ## Pin Todo to one Hermes profile
 
@@ -220,7 +220,7 @@ The value is a profile id. `default` is the Hermes root, the same directory `her
 
 The named profile directory must already exist. Todo does not create a profile.
 
-The server plugin, the `hermes todo` command, and the `todo_board` tool open that profile's `hermes-todo/todo.sqlite3`. The Desktop pane reads and writes the same database through the profile backend it is connected to. Board responses include `todoProfile`. The pane footer shows that id after **Shared with Hermes**, and **Start Now** starts a dedicated session on that profile. A missing profile or an invalid id returns an error and does not create a directory.
+The server plugin, the `hermes todo` command, and the `todo_board` tool open that profile's `hermes-todo/todo.sqlite3`. The Desktop pane reads and writes the same database through the profile backend it is connected to. Board responses include `todoProfile`. The pane footer shows that id after **Shared with Hermes**. A dedicated **Start Now** session uses `PINNED_PROFILE` from the desktop plugin when that constant names a profile, then `todoProfile`, then the ambient Desktop profile. Bot mode does not use the ambient profile. See [Start Now and bot mode](#start-now-and-bot-mode). A missing profile or an invalid id returns an error and does not create a directory.
 
 Set the variable on the Hermes process that serves the Desktop profile. Then choose **Save and Reconnect** so that process starts again. Reloading the renderer does not read a new value.
 
