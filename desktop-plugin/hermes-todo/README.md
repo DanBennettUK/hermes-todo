@@ -34,14 +34,14 @@ The directory and plugin ID must remain `hermes-todo`; the visible label is
 troubleshooting, and rollback instructions.
 
 In v0.2 the capture field always creates an Inbox task. It never fills an empty
-Now slot automatically. Use **Start now** or **Work with Hermes** on an open
-task to make that explicit. The pane has one Board view. Category buckets are
+Now slot automatically. Use **Start Now** on an open
+task to make that explicit. With **bot mode** on (palette: **Toggle Todo bot mode**), Start Now posts the handover into the profile's existing **Bot Chat** instead of creating a session. The pane has one Board view. Category buckets are
 **Today**, **Tomorrow**, **This Week**, **This Month**, and **Soon**, and you
 can drag a card between them. Plan is still **Now**, **Today**, or **Later**,
 with at most one open Now task. The task editor is tabbed and saves as you
 edit. Completion asks for a second click. **Show Todo** in the command palette
-opens the pane. Linked
-active Hermes sessions show a resume action and task detail exposes the durable brief,
+opens the pane. Start Now reopens a
+linked active Hermes session, and task detail exposes the durable brief,
 closure evidence, recurrence identity, and append-only local history. If a
 link request times out after the server committed it, task detail also offers
 **Close linked session** for the currently active link; close it explicitly

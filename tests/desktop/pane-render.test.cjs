@@ -65,6 +65,7 @@ function setup(board, hostProfile = 'work') {
     notify() {},
     notifyError() {},
     navigate() {},
+    openSession: async () => {},
     request: async () => ({}),
     openWorkspace(id, options) {
       return () => options.onClose?.()
@@ -217,7 +218,7 @@ test('the pane shows and starts Hermes on the profile named by the board', async
   try {
     const root = env.mount(env.TodoPane, { ctx: env.ctx })
     assert.match(textOf(root), /v0\.2\.1 · Shared with Hermes · work/)
-    await act(async () => { button(root, 'Work with Hermes').props.onClick() })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
     for (let i = 0; i < 5; i += 1) await act(async () => { await Promise.resolve() })
     const created = calls.find(call => call.method === 'session.create')
     assert.equal(created.params.profile, 'work')
@@ -240,10 +241,289 @@ test('a board profile that is not a profile id leaves the desktop profile in pla
     const root = env.mount(env.TodoPane, { ctx: env.ctx })
     assert.match(textOf(root), /"v0\.2\.1 · Shared with Hermes"/)
     assert.doesNotMatch(textOf(root), /nope/)
-    await act(async () => { button(root, 'Work with Hermes').props.onClick() })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
     for (let i = 0; i < 5; i += 1) await act(async () => { await Promise.resolve() })
     const created = calls.find(call => call.method === 'session.create')
     assert.equal(created.params.profile, 'field')
+  } finally {
+    env.cleanup()
+  }
+})
+
+// -- Start Now and bot mode ---------------------------------------------------
+
+async function flush() {
+  for (let i = 0; i < 8; i += 1) await act(async () => { await Promise.resolve() })
+}
+
+function startNowEnv({ stored = {}, hostProfile = 'field', task = {}, todoProfile } = {}) {
+  const board = {
+    ...categorizedBoard,
+    tasks: categorizedBoard.tasks.map(item => ({ ...item, subtasks: [], ...task })),
+    ...(todoProfile ? { todoProfile } : {})
+  }
+  const env = setup(board, hostProfile)
+  for (const [key, value] of Object.entries(stored)) env.ctx.storage.set(key, value)
+  const rpc = []
+  const opened = []
+  const notices = []
+  const errors = []
+  const rest = []
+  const navigations = []
+  env.rpc = rpc
+  env.opened = opened
+  env.notices = notices
+  env.errors = errors
+  env.rest = rest
+  env.navigations = navigations
+  env.responses = {
+    'session.list': { sessions: [{ id: 'bot-chat-1', title: 'Bot Chat', hidden: true }] },
+    'session.resume': { session_id: 'runtime-bot-1' },
+    'prompt.submit': { status: 'queued' },
+    'session.create': { session_id: 'runtime-1', stored_session_id: 'stored-1' }
+  }
+  env.host.request = async (method, params) => {
+    rpc.push({ method, params })
+    const answer = env.responses[method]
+    if (answer instanceof Error) throw answer
+    return answer ?? {}
+  }
+  env.host.openSession = async (id, options) => { opened.push({ id, options }) }
+  env.host.navigate = path => navigations.push(path)
+  env.host.notify = notice => notices.push(notice)
+  env.host.notifyError = (error, message) => errors.push({ error, message })
+  env.ctx.rest = async (path, options) => {
+    rest.push({ path, options })
+    return { revision: 9, task: { ...board.tasks[0], plan: 'now', ...(path.includes('/session') ? { sessionId: 'stored-1', sessionState: 'active' } : {}) } }
+  }
+  return env
+}
+
+const methods = env => env.rpc.map(call => call.method)
+
+test('each open task shows exactly one Start Now button and no legacy labels', () => {
+  const env = startNowEnv()
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    const painted = textOf(root)
+    const starts = root.root.findAllByType('button').filter(node => containsText(node.props.children, 'Start Now'))
+    assert.equal(starts.length, 1)
+    for (const legacy of ['Work with Hermes', 'Resume with Hermes', 'Open linked session', 'Start now']) {
+      assert.doesNotMatch(painted, new RegExp(legacy))
+    }
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('the palette registers a persisted bot mode toggle', async () => {
+  const env = startNowEnv()
+  try {
+    const rows = []
+    env.ctx.register = row => rows.push(row)
+    env.ctx.onDispose = () => {}
+    env.plugin.register(env.ctx)
+    const row = rows.find(item => item.area === 'palette' && item.data.id === 'hermes-todo.bot-mode')
+    assert.ok(row, 'bot mode palette row')
+    assert.equal(row.data.detail(), 'off')
+    row.data.run()
+    assert.equal(row.data.detail(), 'on')
+    assert.equal(env.ctx.storage.get('bot-mode', false), true)
+    // A reloaded plugin (a new context over the same storage) reads the saved choice.
+    const reloaded = { ...env.ctx, register: row => rows.push(row) }
+    env.plugin.register(reloaded)
+    const again = rows.filter(item => item.data.id === 'hermes-todo.bot-mode').at(-1)
+    assert.equal(again.data.detail(), 'on')
+    again.data.run()
+    assert.equal(env.ctx.storage.get('bot-mode', true), false)
+    assert.ok(rows.some(item => item.data.id === 'hermes-todo.open'))
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('bot mode posts a queued handover to the existing Bot Chat and never creates or links a session', async () => {
+  const env = startNowEnv({ stored: { 'bot-mode': true } })
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    assert.match(textOf(root), /Bot mode on · eevee/)
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.deepEqual(methods(env), ['session.list', 'session.resume', 'prompt.submit'])
+    assert.deepEqual(env.rpc[0].params, { profile: 'eevee', title: 'Bot Chat', limit: 200, include_hidden: true })
+    assert.deepEqual(env.rpc[1].params, { session_id: 'bot-chat-1' })
+    assert.equal(env.rpc[2].params.session_id, 'runtime-bot-1')
+    assert.equal(env.rpc[2].params.queued, true)
+    assert.match(env.rpc[2].params.text, /Hermes Todo task ID: task-1/)
+    assert.match(env.rpc[2].params.text, /Task: Ship the notes/)
+    assert.equal(env.opened.length, 1)
+    assert.equal(env.opened[0].id, 'bot-chat-1')
+    assert.deepEqual(env.opened[0].options, {
+      profile: 'eevee',
+      workspaceOwnerKey: 'bot:eevee',
+      intent: 'tab',
+      workspaceMode: 'bots',
+      tabTitle: 'Bot Chat',
+      awaitHydration: true,
+      forceResume: true
+    })
+    assert.deepEqual(env.navigations, [])
+    // The task is promoted to Now but the shared chat is never linked onto it.
+    const promoted = env.rest.filter(call => call.options.method === 'PATCH')
+    assert.equal(promoted.length, 1)
+    assert.equal(promoted[0].options.body.plan, 'now')
+    assert.equal(env.rest.some(call => call.path.includes('/session')), false)
+    assert.deepEqual(env.errors, [])
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('bot mode uses the saved profile, then the board pin, never the ambient profile', async () => {
+  const saved = startNowEnv({ stored: { 'bot-mode': true, 'bot-mode-profile': 'Ops' }, todoProfile: 'work', hostProfile: 'field' })
+  try {
+    const root = saved.mount(saved.TodoPane, { ctx: saved.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.equal(saved.rpc[0].params.profile, 'ops')
+    assert.equal(saved.opened[0].options.workspaceOwnerKey, 'bot:ops')
+  } finally {
+    saved.cleanup()
+  }
+  const pinned = startNowEnv({ stored: { 'bot-mode': true }, todoProfile: 'work', hostProfile: 'field' })
+  try {
+    const root = pinned.mount(pinned.TodoPane, { ctx: pinned.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.equal(pinned.rpc[0].params.profile, 'work')
+  } finally {
+    pinned.cleanup()
+  }
+})
+
+test('bot mode opens the compaction tip but resumes and posts through the same chat', async () => {
+  const env = startNowEnv({ stored: { 'bot-mode': true } })
+  env.responses['session.list'] = { sessions: [{ id: 'bot-chat-1', title: 'Bot Chat', resolved_id: 'bot-chat-tip' }] }
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.equal(env.rpc[1].params.session_id, 'bot-chat-tip')
+    assert.equal(env.opened[0].id, 'bot-chat-tip')
+  } finally {
+    env.cleanup()
+  }
+})
+
+for (const [name, response] of [
+  ['the lookup fails', new Error('gateway restarting')],
+  ['the lookup is empty', { sessions: [] }],
+  ['no row is titled exactly Bot Chat', { sessions: [{ id: 'other-1', title: 'Bot Chat 2' }, { id: 'other-2', title: 'bot chat' }] }],
+  ['two different chats claim the title', { sessions: [{ id: 'a', title: 'Bot Chat' }, { id: 'b', title: 'Bot Chat' }] }]
+]) {
+  test(`bot mode fails closed when ${name}`, async () => {
+    const env = startNowEnv({ stored: { 'bot-mode': true } })
+    env.responses['session.list'] = response
+    try {
+      const root = env.mount(env.TodoPane, { ctx: env.ctx })
+      await act(async () => { button(root, 'Start Now').props.onClick() })
+      await flush()
+      assert.deepEqual(methods(env), ['session.list'])
+      assert.equal(env.opened.length, 0)
+      assert.equal(env.rest.length, 0, 'the task is not promoted when the chat cannot be found')
+      assert.equal(env.errors.length, 1)
+      assert.match(env.errors[0].message, /Could not start this task/)
+      assert.match(env.errors[0].error.message, /Not (creating a new chat|guessing)/)
+    } finally {
+      env.cleanup()
+    }
+  })
+}
+
+test('bot mode reports a failed post and does not open or create anything', async () => {
+  const env = startNowEnv({ stored: { 'bot-mode': true } })
+  env.responses['prompt.submit'] = new Error('4009 session busy')
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.equal(methods(env).includes('session.create'), false)
+    assert.equal(env.opened.length, 0)
+    assert.equal(env.errors.length, 1)
+    assert.match(env.errors[0].message, /nothing was sent/)
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('bot mode refuses on a Desktop that cannot open sessions, before any request', async () => {
+  const env = startNowEnv({ stored: { 'bot-mode': true } })
+  env.host.openSession = undefined
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.deepEqual(env.rpc, [])
+    assert.deepEqual(env.navigations, [])
+    assert.match(env.notices.at(-1).message, /Update Hermes Desktop/)
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('bot mode off starts a hidden dedicated session, links it and opens it as a bot tab', async () => {
+  const env = startNowEnv({ todoProfile: 'work' })
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    await act(async () => { button(root, 'Start Now').props.onClick() })
+    await flush()
+    assert.deepEqual(methods(env), ['session.create', 'prompt.submit'])
+    assert.equal(env.rpc[0].params.hidden, true)
+    assert.equal(env.rpc[0].params.profile, 'work')
+    assert.match(env.rpc[1].params.text, /Start a dedicated work session/)
+    assert.equal(env.rpc[1].params.queued, undefined)
+    assert.equal(env.rest.some(call => call.path.endsWith('/session?envelope=result')), true)
+    assert.deepEqual(env.opened, [{
+      id: 'stored-1',
+      options: { profile: 'work', workspaceOwnerKey: 'bot:work', intent: 'tab', workspaceMode: 'bots', tabTitle: 'Ship the notes' }
+    }])
+    assert.deepEqual(env.navigations, [])
+  } finally {
+    env.cleanup()
+  }
+})
+
+test('a task with an active linked session reopens it in either mode instead of starting a second', async () => {
+  for (const botMode of [false, true]) {
+    const env = startNowEnv({
+      stored: { 'bot-mode': botMode },
+      task: { sessionId: 'linked-1', sessionState: 'active', plan: 'now' }
+    })
+    try {
+      const root = env.mount(env.TodoPane, { ctx: env.ctx })
+      assert.doesNotMatch(textOf(root), /Resume with Hermes|Open linked session/)
+      await act(async () => { button(root, 'Start Now').props.onClick() })
+      await flush()
+      assert.deepEqual(env.rpc, [])
+      assert.equal(env.opened.length, 1)
+      assert.equal(env.opened[0].id, 'linked-1')
+      assert.equal(env.opened[0].options.intent, 'tab')
+      assert.equal(env.opened[0].options.workspaceMode, 'bots')
+      assert.deepEqual(env.navigations, [])
+    } finally {
+      env.cleanup()
+    }
+  }
+})
+
+test('the footer toggle flips bot mode and shows the target profile', async () => {
+  const env = startNowEnv()
+  try {
+    const root = env.mount(env.TodoPane, { ctx: env.ctx })
+    assert.match(textOf(root), /Bot mode off/)
+    await act(async () => { button(root, 'Toggle bot mode').props.onClick() })
+    assert.match(textOf(root), /Bot mode on · eevee/)
+    assert.equal(env.ctx.storage.get('bot-mode', false), true)
   } finally {
     env.cleanup()
   }

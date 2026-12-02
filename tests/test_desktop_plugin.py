@@ -33,7 +33,7 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
         self.assertIn("Captured tasks wait here until you start or plan them.", source)
         self.assertIn("Drop tasks here to park them.", source)
         self.assertNotIn("jsx('br')", source)
-        self.assertIn("Start now", source)
+        self.assertIn("Start Now", source)
         self.assertIn("expectedRevision: snapshot.revision", source)
         self.assertIn("?envelope=result", source)
         self.assertIn("const aPriority = a.priority || 99", source)
@@ -92,7 +92,7 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
 
     def test_work_prompt_carries_durable_reentry_context_without_private_payload(self) -> None:
         source = PLUGIN_SOURCE.read_text(encoding="utf-8")
-        self.assertIn("function buildWorkPrompt(task)", source)
+        self.assertIn("function buildWorkPrompt(task, { botChat = false } = {})", source)
         self.assertNotIn("from './work-prompt.mjs'", source)
         self.assertIn(
             "text: buildWorkPrompt({ ...task, plan: 'now', inbox: false, sessionId: createdSession.stored_session_id, sessionState: 'active' })",
@@ -121,12 +121,12 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
         node_script = """
         import { readFileSync } from 'node:fs'
         const source = readFileSync('./desktop-plugin/hermes-todo/plugin.js', 'utf8')
-        const start = source.indexOf('function buildWorkPrompt(task) {')
+        const start = source.indexOf('function buildWorkPrompt(task, { botChat = false } = {}) {')
         const end = source.indexOf('function makeId()', start)
         if (start < 0 || end < 0) throw new Error('inline buildWorkPrompt function not found')
         const buildWorkPrompt = new Function(`${source.slice(start, end)}; return buildWorkPrompt`)()
         const task = JSON.parse(readFileSync(0, 'utf8'))
-        process.stdout.write(buildWorkPrompt(task))
+        process.stdout.write(JSON.stringify([buildWorkPrompt(task), buildWorkPrompt(task, { botChat: true })]))
         """
         result = subprocess.run(
             ["node", "--input-type=module", "-e", node_script],
@@ -137,7 +137,12 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        prompt = result.stdout
+        prompt, bot_prompt = json.loads(result.stdout)
+        self.assertIn("Start a dedicated work session", prompt)
+        self.assertNotIn("Start a dedicated work session", bot_prompt)
+        self.assertIn("Start Now from Hermes Todo", bot_prompt)
+        self.assertIn("Hermes Todo task ID: task-123", bot_prompt)
+        self.assertNotIn("PRIVATE_SOURCE_PAYLOAD", bot_prompt)
 
         self.assertIn(f"Task: {task['title'][:160]}", prompt)
         self.assertNotIn(f"Task: {task['title'][:161]}", prompt)
@@ -161,12 +166,11 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
         self.assertIn("/history?limit=40", source)
         self.assertIn("/session/complete", source)
         self.assertIn("task.sessionId && task.sessionState === 'active'", source)
-        self.assertIn("Resume with Hermes", source)
         self.assertIn("Close linked session", source)
         self.assertIn("completeSession(task.id)", source)
         self.assertIn("remote.linkSession(task.id, createdSession.stored_session_id)", source)
         self.assertLess(
-            source.index("if (task.sessionId && task.sessionState === 'active')"),
+            source.index("if (hasActiveSession) {"),
             source.index("createdSession = await host.request('session.create'"),
         )
         self.assertLess(
@@ -176,6 +180,67 @@ class HermesTodoDesktopContractTests(unittest.TestCase):
         # Cleanup must be reported, never swallowed by an empty catch.
         self.assertNotIn("session.close', { session_id: createdSession.session_id }).catch", source)
         self.assertIn("reportCleanupFailures(cleanupFailures", source)
+
+    def test_start_now_is_the_only_start_control(self) -> None:
+        source = PLUGIN_SOURCE.read_text(encoding="utf-8")
+
+        self.assertIn("'Start Now'", source)
+        self.assertEqual(source.count("onClick: () => void startNow(task)"), 1)
+        for retired in (
+            "Work with Hermes",
+            "Resume with Hermes",
+            "Open linked session",
+            "Start now",
+            "workWithHermes",
+            "canWorkWithHermes",
+        ):
+            self.assertNotIn(retired, source)
+        # Opening a session never falls back to path navigation.
+        self.assertNotIn("host.navigate(", source)
+
+    def test_bot_mode_toggle_is_a_persisted_palette_command(self) -> None:
+        source = PLUGIN_SOURCE.read_text(encoding="utf-8")
+
+        self.assertIn("const BOT_MODE_KEY = 'bot-mode'", source)
+        self.assertIn("ctx.storage.get(BOT_MODE_KEY, false)", source)
+        self.assertIn("ctx.storage.set(BOT_MODE_KEY, enabled)", source)
+        self.assertIn("id: 'hermes-todo.bot-mode'", source)
+        self.assertIn("label: 'Toggle Todo bot mode'", source)
+        self.assertIn("keepOpen: true", source)
+        self.assertIn("const DEFAULT_BOT_PROFILE = 'eevee'", source)
+        self.assertIn("ctx.storage.get(BOT_PROFILE_KEY, '')", source)
+
+    def test_bot_mode_path_lists_resumes_submits_and_opens_but_never_creates(self) -> None:
+        source = PLUGIN_SOURCE.read_text(encoding="utf-8")
+        start = source.index("if (botMode) {")
+        end = source.index("// Bot mode off: a dedicated hidden session")
+        branch = source[start:end]
+
+        self.assertIn("findBotChat(profile)", branch)
+        self.assertIn("'session.resume'", branch)
+        self.assertIn("'prompt.submit'", branch)
+        self.assertIn("queued: true", branch)
+        self.assertIn("openStoredSessionTab(chat.openId", branch)
+        self.assertNotIn("session.create", branch)
+        self.assertNotIn("linkSession", branch)
+        self.assertLess(branch.index("findBotChat(profile)"), branch.index("promote()"))
+        self.assertLess(branch.index("'prompt.submit'"), branch.index("openStoredSessionTab("))
+
+        lookup = source[source.index("async function findBotChat("):source.index("// Opens a stored session as a tab")]
+        self.assertIn("include_hidden: true", lookup)
+        self.assertIn("title: BOT_CHAT_TITLE", lookup)
+        self.assertNotIn("session.create", lookup)
+
+        opener = source[source.index("async function openStoredSessionTab("):source.index("const emptyBoard")]
+        self.assertIn("typeof host.openSession !== 'function'", opener)
+        self.assertIn("workspaceMode: 'bots'", opener)
+        self.assertIn("intent: 'tab'", opener)
+
+    def test_dedicated_sessions_are_born_hidden(self) -> None:
+        source = PLUGIN_SOURCE.read_text(encoding="utf-8")
+        params = source[source.index("const params = {\n          cols: 96,"):source.index("const cwd = host.state.cwd")]
+
+        self.assertIn("hidden: true", params)
 
     def test_due_helpers_use_task_timezone_with_a_safe_legacy_fallback(self) -> None:
         source = PLUGIN_SOURCE.read_text(encoding="utf-8")
